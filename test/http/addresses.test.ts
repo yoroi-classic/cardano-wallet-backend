@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify'
 import { buildServer } from '../../src/http/server.js'
 import type { ChainProvider } from '../../src/providers/provider.js'
 import type { Utxo, WalletTransaction } from '../../src/domain/types/transactions.js'
-import { ProviderError } from '../../src/domain/errors.js'
+import { NotImplementedError, ProviderError } from '../../src/domain/errors.js'
 import { fakeProvider } from '../support/fake-provider.js'
 
 function addressBytes(
@@ -627,6 +627,50 @@ describe('POST /v1/addresses/utxos', () => {
     })
     expect(res.statusCode).toBe(502)
   })
+
+  it.each(['/v1/addresses/utxos', '/v1/addresses/txs'])(
+    '%s rejects an address for another network',
+    async (url) => {
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [],
+          getTxHistoryByAddresses: async () => [],
+        }),
+        info: { version: 'test', network: 'preprod', provider: 'test' },
+      })
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        payload: { addresses: [shelleyAddress(0, 1, 56, 7)] },
+      })
+      expect(res.statusCode).toBe(400)
+    },
+  )
+
+  it.each([
+    ['/v1/addresses/utxos', 'credential-only', [USED_CREDENTIAL]],
+    ['/v1/addresses/utxos', 'mixed', [USED, USED_CREDENTIAL]],
+    ['/v1/addresses/txs', 'credential-only', [USED_CREDENTIAL]],
+    ['/v1/addresses/txs', 'mixed', [USED, USED_CREDENTIAL]],
+  ])(
+    '%s answers 501 for a %s request when the provider has no credential index',
+    async (url, _kind, addresses) => {
+      const unsupported = async () => {
+        throw new NotImplementedError('no credential index')
+      }
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [],
+          getTxHistoryByAddresses: async () => [],
+          getUtxosByPaymentCredentials: unsupported,
+          getTxHistoryByPaymentCredentials: unsupported,
+        }),
+      })
+      const res = await app.inject({ method: 'POST', url, payload: { addresses } })
+      expect(res.statusCode).toBe(501)
+      expect(res.json()).toMatchObject({ error: { code: 'NOT_IMPLEMENTED' } })
+    },
+  )
 
   it('rejects a malformed credential before querying either provider method', async () => {
     const malformed = bech32.encode('addr_vkh', bech32.toWords(new Uint8Array(27)), 1023)

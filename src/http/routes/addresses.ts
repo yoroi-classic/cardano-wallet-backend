@@ -90,7 +90,7 @@ function isBech32PaymentAddress(value: string, expectedNetworkId?: number): bool
  * other rejects, and something that is neither still 400s.
  *
  * A batch mixing Byron and Shelley addresses is not rejected as a batch because of that.
- * Each address is checked independently under `.every()` below, so a genuinely valid Byron
+ * Each address is checked independently, so a genuinely valid Byron
  * address alongside genuinely valid Shelley addresses passes: the original bug was that
  * Byron was *unconditionally* rejected here, never that mixing kinds was disallowed. Only a
  * malformed address of either kind still fails the whole batch.

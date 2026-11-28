@@ -70,6 +70,19 @@ describe('koios getUtxosByAddresses', () => {
     })
   })
 
+  it('returns two outputs of one transaction from the credential UTxO read', async () => {
+    const { fetchImpl } = fakeFetch(async () => [
+      { ...ROW, tx_index: 0, value: '1000000' },
+      { ...ROW, tx_index: 1, value: '2000000' },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+    const result = await provider.getUtxosByPaymentCredentials(['03'.repeat(28)])
+    expect(result.map((utxo) => [utxo.outputIndex, utxo.value])).toEqual([
+      [0, '1000000'],
+      [1, '2000000'],
+    ])
+  })
+
   it('follows credential UTxO pages past the 1000-row response limit', async () => {
     const rows = Array.from({ length: 1_001 }, (_, index) => ({
       ...ROW,
@@ -1057,6 +1070,81 @@ describe('koios getTxHistoryByAddresses', () => {
     expect(history.map((transaction) => transaction.block)).toEqual(
       Array.from({ length: 50 }, (_, index) => index + 1),
     )
+  })
+
+  it('chooses the oldest page when credential history is older than address history', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const { fetchImpl, calls } = mixedHistoryFetch(
+      Array.from({ length: 50 }, (_, index) => ({
+        tx_hash: hash('a', index + 100),
+        block_height: index + 100,
+      })),
+      Array.from({ length: 50 }, (_, index) => ({
+        tx_hash: hash('c', index + 1),
+        block_height: index + 1,
+      })),
+    )
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+    const listUrls = calls.map((call) => call.url).filter((url) => !url.includes('/tx_info'))
+    expect(listUrls.filter((url) => url.includes('/address_txs')).length).toBeGreaterThan(0)
+    for (const url of listUrls) {
+      expect(url).toMatch(/\/(address|credential)_txs\?order=block_height\.asc,tx_hash\.asc&/)
+    }
+  })
+
+  it('pages a long credential history from /credential_txs', async () => {
+    const hash = (index: number) => 'c' + index.toString(16).padStart(63, '0')
+    const { fetchImpl, calls } = mixedHistoryFetch(
+      [],
+      Array.from({ length: 60 }, (_, index) => ({
+        tx_hash: hash(index),
+        block_height: index < 55 ? 1 : 2,
+      })),
+    )
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)])
+
+    expect(history).toHaveLength(55)
+    const listUrls = calls.map((call) => call.url).filter((url) => !url.includes('/tx_info'))
+    expect(listUrls.length).toBeGreaterThan(1)
+    for (const url of listUrls) {
+      expect(url).toContain('/credential_txs?order=block_height.asc,tx_hash.asc&')
+    }
+  })
+
+  it('counts a transaction found by both an address and a credential once', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const addressRows = Array.from({ length: 50 }, (_, index) => ({
+      tx_hash: hash('a', index + 1),
+      block_height: index + 1,
+    }))
+    const { fetchImpl, calls } = mixedHistoryFetch(addressRows, [
+      addressRows[0]!,
+      { tx_hash: hash('c', 51), block_height: 51 },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+    const hashes = calls
+      .filter((call) => call.url.includes('/tx_info'))
+      .flatMap((call) => (JSON.parse(String(call.body)) as { _tx_hashes: string[] })._tx_hashes)
+    expect(hashes).toHaveLength(50)
+    expect(new Set(hashes).size).toBe(50)
   })
 
   it('orders a block shared by address and credential history in chain order', async () => {

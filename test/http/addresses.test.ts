@@ -551,24 +551,30 @@ describe('POST /v1/addresses/utxos', () => {
     expect(credentialCalls).toEqual([['03'.repeat(28)], ['03'.repeat(28)]])
   })
 
-  it('returns one row when the same output lists its assets in a different order', async () => {
-    const first = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
-    const second = { policyId: 'b'.repeat(56), assetName: '42', quantity: '2' }
-    const output = { ...utxo(USED), assets: [first, second] }
-    app = await buildServer({
-      provider: fakeProvider({
-        getUtxosByAddresses: async () => [output],
-        getUtxosByPaymentCredentials: async () => [{ ...output, assets: [second, first] }],
-      }),
-    })
-    const res = await app.inject({
-      method: 'POST',
-      url: '/v1/addresses/utxos',
-      payload: { addresses: [USED, USED_CREDENTIAL] },
-    })
-    expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual([output])
-  })
+  it.each([
+    ['different policies', 'b'.repeat(56)],
+    ['one policy', 'a'.repeat(56)],
+  ])(
+    'returns one row when the same output lists assets under %s in a different order',
+    async (_case, secondPolicy) => {
+      const first = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
+      const second = { policyId: secondPolicy, assetName: '42', quantity: '2' }
+      const output = { ...utxo(USED), assets: [first, second] }
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [output],
+          getUtxosByPaymentCredentials: async () => [{ ...output, assets: [second, first] }],
+        }),
+      })
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/addresses/utxos',
+        payload: { addresses: [USED, USED_CREDENTIAL] },
+      })
+      expect(res.statusCode).toBe(200)
+      expect(res.json()).toEqual([output])
+    },
+  )
 
   it('rejects an output reference whose rows disagree on value', async () => {
     const output = utxo(USED)

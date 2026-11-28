@@ -1039,6 +1039,26 @@ describe('koios getTxHistoryByAddresses', () => {
     })
   })
 
+  it('cuts a mixed page at 50 transactions when the next union row is in a later block', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const addressRows = Array.from({ length: 51 }, (_, index) => ({
+      tx_hash: hash('a', index + 1),
+      block_height: index + 1,
+    }))
+    const { fetchImpl } = mixedHistoryFetch(addressRows, [
+      { tx_hash: hash('c', 60), block_height: 60 },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+  })
+
   it('orders a block shared by address and credential history in chain order', async () => {
     const addressTx = 'a'.repeat(64)
     const credentialTx = 'c'.repeat(64)

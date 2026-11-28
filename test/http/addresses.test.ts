@@ -576,6 +576,42 @@ describe('POST /v1/addresses/utxos', () => {
     },
   )
 
+  it('sorts assets by policy and name together when comparing one output', async () => {
+    // Equal quantities, two assets sharing a policy and two sharing a name: a sort keyed on the
+    // policy, the name or the quantity alone leaves the two orders different.
+    const x = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
+    const y = { policyId: 'a'.repeat(56), assetName: '42', quantity: '1' }
+    const z = { policyId: 'b'.repeat(56), assetName: '41', quantity: '1' }
+    const output = { ...utxo(USED), assets: [x, y, z] }
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => [output],
+        getUtxosByPaymentCredentials: async () => [{ ...output, assets: [z, y, x] }],
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual([output])
+  })
+
+  it('returns two outputs of one transaction as separate rows', async () => {
+    const outputs = [utxo(USED), { ...utxo(USED), outputIndex: 1 }]
+    app = await buildServer({
+      provider: fakeProvider({ getUtxosByAddresses: async () => outputs }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual(outputs)
+  })
+
   it('rejects an output reference whose rows disagree on value', async () => {
     const output = utxo(USED)
     app = await buildServer({

@@ -30,6 +30,21 @@ describe('blockfrost provider — capabilities not yet implemented', () => {
     )
   })
 
+  it.each([
+    [
+      'getUtxosByPaymentCredentials',
+      (provider: ReturnType<typeof testProvider>) =>
+        provider.getUtxosByPaymentCredentials(['a'.repeat(56)]),
+    ],
+    [
+      'getTxHistoryByPaymentCredentials',
+      (provider: ReturnType<typeof testProvider>) =>
+        provider.getTxHistoryByPaymentCredentials(['a'.repeat(56)], 7, []),
+    ],
+  ])('%s answers NotImplementedError rather than an empty result', async (_name, read) => {
+    await expect(read(testProvider())).rejects.toBeInstanceOf(NotImplementedError)
+  })
+
   it('filterUsedPaymentCredentials names the missing payment-credential index', async () => {
     const provider = testProvider()
     // The message must state the real reason rather than the generic "not built yet", so issue #111

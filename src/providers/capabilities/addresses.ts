@@ -38,9 +38,15 @@ export interface AddressCapability {
    */
   getTxHistoryByAddresses(addresses: string[], afterBlock?: number): Promise<WalletTransaction[]>
 
-  /** Transaction history controlled by any of the given payment-key credentials. */
+  /**
+   * Transaction history controlled by any of the given payment-key credentials, merged with the
+   * history of any given full addresses, oldest first and paged on `afterBlock` like
+   * `getTxHistoryByAddresses`. Both sides are combined before one page is chosen, so the page
+   * keeps chain order within a block and a block-height cursor cannot skip either side.
+   */
   getTxHistoryByPaymentCredentials(
     paymentCredentials: string[],
     afterBlock?: number,
+    addresses?: string[],
   ): Promise<WalletTransaction[]>
 }

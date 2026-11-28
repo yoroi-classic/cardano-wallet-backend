@@ -251,6 +251,7 @@ export function createAddressMethods(client: BlockfrostClient): AddressCapabilit
     async getTxHistoryByPaymentCredentials(
       _paymentCredentials: string[],
       _afterBlock?: number,
+      _addresses?: string[],
     ): Promise<WalletTransaction[]> {
       return notImplemented(
         'getTxHistoryByPaymentCredentials',

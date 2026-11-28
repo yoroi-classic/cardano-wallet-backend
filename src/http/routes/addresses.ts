@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { isByronAddress } from '../../domain/byron-address.js'
 import { BadRequestError, ProviderError } from '../../domain/errors.js'
 import type { ChainProvider } from '../../providers/provider.js'
+import type { Utxo } from '../../domain/types/transactions.js'
 
 // A wallet asks about a batch of derived addresses at once; cap it to keep upstream
 // requests bounded.
@@ -131,27 +132,28 @@ function partitionAddresses(inputs: string[], expectedNetworkId?: number) {
   return { paymentAddresses, paymentCredentials: distinct(paymentCredentials) }
 }
 
-function mergeUtxos<T extends { txHash: string; outputIndex: number }>(...sets: T[][]): T[] {
-  const unique = new Map<string, T>()
-  for (const item of sets.flat()) {
-    const key = `${item.txHash}#${item.outputIndex}`
-    const previous = unique.get(key)
-    if (previous !== undefined && JSON.stringify(previous) !== JSON.stringify(item)) {
-      throw new ProviderError(`provider returned conflicting UTxO rows for ${key}`)
-    }
-    unique.set(key, item)
-  }
-  return [...unique.values()]
+// Koios returns an output's assets in no stable order, so two reads of one output can list the
+// same assets differently. Compare outputs with their assets sorted.
+function comparableUtxo(item: Utxo): string {
+  const unit = (asset: Utxo['assets'][number]) => asset.policyId + asset.assetName
+  const assets = [...item.assets].sort((left, right) =>
+    unit(left) < unit(right) ? -1 : unit(left) > unit(right) ? 1 : 0,
+  )
+  return JSON.stringify({ ...item, assets })
 }
 
-function mergeHistory<T extends { txHash: string; block: number }>(...sets: T[][]): T[] {
-  const unique = new Map<string, T>()
-  for (const item of sets.flat()) unique.set(item.txHash, item)
-  const sorted = [...unique.values()].sort((left, right) => left.block - right.block)
-  let end = Math.min(50, sorted.length)
-  const boundary = sorted[end - 1]?.block
-  while (end < sorted.length && sorted[end]?.block === boundary) end += 1
-  return sorted.slice(0, end)
+function mergeUtxos(...sets: Utxo[][]): Utxo[] {
+  const unique = new Map<string, { item: Utxo; comparable: string }>()
+  for (const item of sets.flat()) {
+    const key = `${item.txHash}#${item.outputIndex}`
+    const comparable = comparableUtxo(item)
+    const previous = unique.get(key)
+    if (previous === undefined) unique.set(key, { item, comparable })
+    else if (previous.comparable !== comparable) {
+      throw new ProviderError(`provider returned conflicting UTxO rows for ${key}`)
+    }
+  }
+  return [...unique.values()].map(({ item }) => item)
 }
 
 /** Address-level reads: discovery, and reads keyed by an address set rather than a stake key. */
@@ -236,14 +238,14 @@ export function registerAddressRoutes(
       parsed.data.addresses,
       expectedNetworkId,
     )
-    const [addressHistory, credentialHistory] = await Promise.all([
-      paymentAddresses.length === 0
-        ? []
-        : provider.getTxHistoryByAddresses(paymentAddresses, parsed.data.after),
-      paymentCredentials.length === 0
-        ? []
-        : provider.getTxHistoryByPaymentCredentials(paymentCredentials, parsed.data.after),
-    ])
-    return mergeHistory(addressHistory, credentialHistory)
+    // A mixed set is read in one provider call: the provider merges both sides before choosing
+    // and hydrating the page, which a route-level merge of two hydrated pages cannot do.
+    return paymentCredentials.length === 0
+      ? provider.getTxHistoryByAddresses(paymentAddresses, parsed.data.after)
+      : provider.getTxHistoryByPaymentCredentials(
+          paymentCredentials,
+          parsed.data.after,
+          paymentAddresses,
+        )
   })
 }

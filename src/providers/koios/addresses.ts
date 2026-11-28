@@ -259,20 +259,35 @@ async function boundedHistoryRows(
   return [...distinct.values()]
 }
 
-async function historyForSet(
+interface HistorySource {
+  values: string[]
+  path: string
+  toBody: (chunk: string[]) => unknown
+}
+
+async function historyForSources(
   koios: KoiosClient,
-  values: string[],
-  path: string,
-  toBody: (chunk: string[]) => unknown,
+  sources: HistorySource[],
 ): Promise<WalletTransaction[]> {
-  if (values.length === 0) return []
-  const rows = await koios.readWithRetry(path, () =>
-    boundedHistoryRows(koios, values, path, toBody),
-  )
+  // Each source's bounded walk holds every row of its own first page, so their union holds every
+  // row of the combined first page. Choosing that page from the union, before one hydration,
+  // keeps a mixed address and credential page in chain order and its cursor exact.
+  const rows = (
+    await Promise.all(
+      sources
+        .filter((source) => source.values.length > 0)
+        .map((source) =>
+          koios.readWithRetry(source.path, () =>
+            boundedHistoryRows(koios, source.values, source.path, source.toBody),
+          ),
+        ),
+    )
+  ).flat()
   if (rows.length === 0) return []
 
-  // A transaction can match several members of the set. Collapse it before choosing the page,
-  // then preserve the whole final block so the caller's block-height cursor cannot skip a tie.
+  // A transaction can match several members of the set, or both sides. Collapse it before
+  // choosing the page, then preserve the whole final block so the caller's block-height cursor
+  // cannot skip a tie.
   const byHash = new Map<string, AddressTxRow>()
   for (const row of rows) byHash.set(row.tx_hash, row)
   const sorted = [...byHash.values()].sort(
@@ -285,6 +300,17 @@ async function historyForSet(
     koios,
     sorted.slice(0, end).map((row) => row.tx_hash),
   )
+}
+
+function addressHistorySource(addresses: string[], afterBlock?: number): HistorySource {
+  return {
+    values: addresses,
+    path: '/address_txs?order=block_height.asc,tx_hash.asc',
+    toBody: (chunk) => ({
+      _addresses: chunk,
+      ...(afterBlock === undefined ? {} : { _after_block_height: afterBlock }),
+    }),
+  }
 }
 
 export function createAddressMethods(koios: KoiosClient): AddressCapability {
@@ -372,23 +398,25 @@ export function createAddressMethods(koios: KoiosClient): AddressCapability {
       addresses: string[],
       afterBlock?: number,
     ): Promise<WalletTransaction[]> {
-      const path = '/address_txs?order=block_height.asc,tx_hash.asc'
-      return historyForSet(koios, addresses, path, (chunk) => ({
-        _addresses: chunk,
-        ...(afterBlock === undefined ? {} : { _after_block_height: afterBlock }),
-      }))
+      return historyForSources(koios, [addressHistorySource(addresses, afterBlock)])
     },
 
     async getTxHistoryByPaymentCredentials(
       paymentCredentials: string[],
       afterBlock?: number,
+      addresses: string[] = [],
     ): Promise<WalletTransaction[]> {
-      const path = '/credential_txs?order=block_height.asc,tx_hash.asc'
-      const credentials = [...new Set(paymentCredentials)]
-      return historyForSet(koios, credentials, path, (chunk) => ({
-        _payment_credentials: chunk,
-        ...(afterBlock === undefined ? {} : { _after_block_height: afterBlock }),
-      }))
+      return historyForSources(koios, [
+        addressHistorySource(addresses, afterBlock),
+        {
+          values: [...new Set(paymentCredentials)],
+          path: '/credential_txs?order=block_height.asc,tx_hash.asc',
+          toBody: (chunk) => ({
+            _payment_credentials: chunk,
+            ...(afterBlock === undefined ? {} : { _after_block_height: afterBlock }),
+          }),
+        },
+      ])
     },
   }
 }

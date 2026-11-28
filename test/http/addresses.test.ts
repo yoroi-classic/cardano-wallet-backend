@@ -551,6 +551,41 @@ describe('POST /v1/addresses/utxos', () => {
     expect(credentialCalls).toEqual([['03'.repeat(28)], ['03'.repeat(28)]])
   })
 
+  it('returns one row when the same output lists its assets in a different order', async () => {
+    const first = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
+    const second = { policyId: 'b'.repeat(56), assetName: '42', quantity: '2' }
+    const output = { ...utxo(USED), assets: [first, second] }
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => [output],
+        getUtxosByPaymentCredentials: async () => [{ ...output, assets: [second, first] }],
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual([output])
+  })
+
+  it('rejects an output reference whose rows disagree on value', async () => {
+    const output = utxo(USED)
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => [output],
+        getUtxosByPaymentCredentials: async () => [{ ...output, value: '3000000' }],
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(502)
+  })
+
   it('rejects a malformed credential before querying either provider method', async () => {
     const malformed = bech32.encode('addr_vkh', bech32.toWords(new Uint8Array(27)), 1023)
     app = await buildServer({ provider: fakeProvider({}) })
@@ -687,31 +722,50 @@ describe('POST /v1/addresses/txs', () => {
     expect(res.json()).toEqual([tx('aa')])
   })
 
-  it('accepts mixed address and credential history and deduplicates transaction hashes', async () => {
-    const transaction = tx('ab')
+  it('reads mixed address and credential history through one provider call', async () => {
+    const history = [tx('ab')]
     const addressCalls: string[][] = []
-    const credentialCalls: string[][] = []
+    const credentialCalls: [string[], number | undefined, string[] | undefined][] = []
     app = await buildServer({
       provider: fakeProvider({
         getTxHistoryByAddresses: async (addresses) => {
           addressCalls.push(addresses)
-          return [transaction]
+          return []
         },
-        getTxHistoryByPaymentCredentials: async (credentials) => {
-          credentialCalls.push(credentials)
-          return [transaction]
+        getTxHistoryByPaymentCredentials: async (credentials, afterBlock, addresses) => {
+          credentialCalls.push([credentials, afterBlock, addresses])
+          return history
         },
       }),
     })
     const res = await app.inject({
       method: 'POST',
       url: '/v1/addresses/txs',
-      payload: { addresses: [USED, USED_CREDENTIAL] },
+      payload: { addresses: [USED, USED_CREDENTIAL], after: 7 },
     })
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual([transaction])
-    expect(addressCalls).toEqual([[USED]])
-    expect(credentialCalls).toEqual([['03'.repeat(28)]])
+    expect(res.json()).toEqual(history)
+    expect(addressCalls).toEqual([])
+    expect(credentialCalls).toEqual([[['03'.repeat(28)], 7, [USED]]])
+  })
+
+  it('passes the after cursor to a credential-only history read', async () => {
+    const credentialCalls: [string[], number | undefined, string[] | undefined][] = []
+    app = await buildServer({
+      provider: fakeProvider({
+        getTxHistoryByPaymentCredentials: async (credentials, afterBlock, addresses) => {
+          credentialCalls.push([credentials, afterBlock, addresses])
+          return []
+        },
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/txs',
+      payload: { addresses: [USED_CREDENTIAL], after: 7 },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(credentialCalls).toEqual([[['03'.repeat(28)], 7, []]])
   })
 
   it('passes the after cursor through as a block height', async () => {

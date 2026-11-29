@@ -16,9 +16,11 @@ function testProvider() {
 }
 
 /**
- * The one capability this driver still does not cover is `filterUsedPaymentCredentials`, and not
- * because it is unbuilt: Blockfrost has no payment-credential index to serve it from. It answers
- * `NotImplementedError` (501) rather than a generic error or a silently empty result. Asset,
+ * The capabilities this driver does not cover are the payment-credential reads:
+ * `filterUsedPaymentCredentials`, `getUtxosByPaymentCredentials` and
+ * `getTxHistoryByPaymentCredentials`. They are not unbuilt: Blockfrost has no payment-credential
+ * index to serve them from. Each answers `NotImplementedError` (501) rather than a generic error
+ * or a silently empty result. Asset,
  * governance and pool reads, transaction/reward history and utxo-by-reference used to live here and
  * are now implemented, each covered by its own suite.
  */
@@ -28,6 +30,21 @@ describe('blockfrost provider — capabilities not yet implemented', () => {
     await expect(provider.filterUsedPaymentCredentials(['a'.repeat(56)])).rejects.toBeInstanceOf(
       NotImplementedError,
     )
+  })
+
+  it.each([
+    [
+      'getUtxosByPaymentCredentials',
+      (provider: ReturnType<typeof testProvider>) =>
+        provider.getUtxosByPaymentCredentials(['a'.repeat(56)]),
+    ],
+    [
+      'getTxHistoryByPaymentCredentials',
+      (provider: ReturnType<typeof testProvider>) =>
+        provider.getTxHistoryByPaymentCredentials(['a'.repeat(56)], 7, []),
+    ],
+  ])('%s answers NotImplementedError rather than an empty result', async (_name, read) => {
+    await expect(read(testProvider())).rejects.toBeInstanceOf(NotImplementedError)
   })
 
   it('filterUsedPaymentCredentials names the missing payment-credential index', async () => {

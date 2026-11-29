@@ -779,6 +779,40 @@ describe('real responses validate against the schemas the spec publishes', () =>
   })
 })
 
+describe('spec references', () => {
+  it('resolves every internal $ref', () => {
+    const missing: string[] = []
+    const visit = (node: unknown): void => {
+      if (Array.isArray(node)) node.forEach(visit)
+      else if (node !== null && typeof node === 'object') {
+        for (const [key, value] of Object.entries(node)) {
+          if (key === '$ref' && typeof value === 'string' && value.startsWith('#/')) {
+            let target: unknown = openapi
+            for (const part of value.slice(2).split('/')) {
+              target = (target as Record<string, unknown> | undefined)?.[part]
+            }
+            if (target === undefined) missing.push(value)
+          } else visit(value)
+        }
+      }
+    }
+    visit(openapi)
+    expect(missing).toEqual([])
+  })
+
+  it.each(['/v1/addresses/utxos', '/v1/addresses/txs'])(
+    'documents 501 for %s when the provider has no credential index',
+    (path) => {
+      const responses = (
+        openapi.paths as unknown as Record<string, { post: { responses: object } }>
+      )[path]?.post.responses
+      expect(responses).toHaveProperty('501', {
+        $ref: '#/components/responses/CredentialReadUnavailable',
+      })
+    },
+  )
+})
+
 describe('GET /v1/openapi.json', () => {
   it('serves the contract from the instance that implements it', async () => {
     const app = await buildServer({ provider: fakeProvider() })

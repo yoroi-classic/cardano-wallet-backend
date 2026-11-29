@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify'
 import { buildServer } from '../../src/http/server.js'
 import type { ChainProvider } from '../../src/providers/provider.js'
 import type { Utxo, WalletTransaction } from '../../src/domain/types/transactions.js'
-import { ProviderError } from '../../src/domain/errors.js'
+import { NotImplementedError, ProviderError } from '../../src/domain/errors.js'
 import { fakeProvider } from '../support/fake-provider.js'
 
 function addressBytes(
@@ -447,7 +447,7 @@ describe('filter-used route', () => {
 
 describe('POST /v1/addresses/utxos', () => {
   const utxo = (address: string): Utxo => ({
-    txHash: 'a'.repeat(64),
+    txHash: address === USED ? 'b'.repeat(64) : 'a'.repeat(64),
     outputIndex: 0,
     address,
     blockHeight: 10_000_000,
@@ -512,6 +512,175 @@ describe('POST /v1/addresses/utxos', () => {
 
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual([utxo(BYRON_ICARUS), utxo(USED)])
+  })
+
+  it('accepts credential-only and mixed batches and deduplicates overlapping output references', async () => {
+    const output = utxo(USED)
+    let addressCalls = 0
+    const credentialCalls: string[][] = []
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => {
+          addressCalls += 1
+          return [output]
+        },
+        getUtxosByPaymentCredentials: async (credentials) => {
+          credentialCalls.push(credentials)
+          return [output]
+        },
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual([output])
+    expect(addressCalls).toBe(1)
+    expect(credentialCalls).toEqual([['03'.repeat(28)]])
+
+    const credentialOnly = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED_CREDENTIAL] },
+    })
+    expect(credentialOnly.statusCode).toBe(200)
+    expect(credentialOnly.json()).toEqual([output])
+    expect(addressCalls).toBe(1)
+    expect(credentialCalls).toEqual([['03'.repeat(28)], ['03'.repeat(28)]])
+  })
+
+  it.each([
+    ['different policies', 'b'.repeat(56)],
+    ['one policy', 'a'.repeat(56)],
+  ])(
+    'returns one row when the same output lists assets under %s in a different order',
+    async (_case, secondPolicy) => {
+      const first = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
+      const second = { policyId: secondPolicy, assetName: '42', quantity: '2' }
+      const output = { ...utxo(USED), assets: [first, second] }
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [output],
+          getUtxosByPaymentCredentials: async () => [{ ...output, assets: [second, first] }],
+        }),
+      })
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/addresses/utxos',
+        payload: { addresses: [USED, USED_CREDENTIAL] },
+      })
+      expect(res.statusCode).toBe(200)
+      expect(res.json()).toEqual([output])
+    },
+  )
+
+  it('sorts assets by policy and name together when comparing one output', async () => {
+    // Equal quantities, two assets sharing a policy and two sharing a name: a sort keyed on the
+    // policy, the name or the quantity alone leaves the two orders different.
+    const x = { policyId: 'a'.repeat(56), assetName: '41', quantity: '1' }
+    const y = { policyId: 'a'.repeat(56), assetName: '42', quantity: '1' }
+    const z = { policyId: 'b'.repeat(56), assetName: '41', quantity: '1' }
+    const output = { ...utxo(USED), assets: [x, y, z] }
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => [output],
+        getUtxosByPaymentCredentials: async () => [{ ...output, assets: [z, y, x] }],
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual([output])
+  })
+
+  it('returns two outputs of one transaction as separate rows', async () => {
+    const outputs = [utxo(USED), { ...utxo(USED), outputIndex: 1 }]
+    app = await buildServer({
+      provider: fakeProvider({ getUtxosByAddresses: async () => outputs }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED] },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual(outputs)
+  })
+
+  it('rejects an output reference whose rows disagree on value', async () => {
+    const output = utxo(USED)
+    app = await buildServer({
+      provider: fakeProvider({
+        getUtxosByAddresses: async () => [output],
+        getUtxosByPaymentCredentials: async () => [{ ...output, value: '3000000' }],
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [USED, USED_CREDENTIAL] },
+    })
+    expect(res.statusCode).toBe(502)
+  })
+
+  it.each(['/v1/addresses/utxos', '/v1/addresses/txs'])(
+    '%s rejects an address for another network',
+    async (url) => {
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [],
+          getTxHistoryByAddresses: async () => [],
+        }),
+        info: { version: 'test', network: 'preprod', provider: 'test' },
+      })
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        payload: { addresses: [shelleyAddress(0, 1, 56, 7)] },
+      })
+      expect(res.statusCode).toBe(400)
+    },
+  )
+
+  it.each([
+    ['/v1/addresses/utxos', 'credential-only', [USED_CREDENTIAL]],
+    ['/v1/addresses/utxos', 'mixed', [USED, USED_CREDENTIAL]],
+    ['/v1/addresses/txs', 'credential-only', [USED_CREDENTIAL]],
+    ['/v1/addresses/txs', 'mixed', [USED, USED_CREDENTIAL]],
+  ])(
+    '%s answers 501 for a %s request when the provider has no credential index',
+    async (url, _kind, addresses) => {
+      const unsupported = async () => {
+        throw new NotImplementedError('no credential index')
+      }
+      app = await buildServer({
+        provider: fakeProvider({
+          getUtxosByAddresses: async () => [],
+          getTxHistoryByAddresses: async () => [],
+          getUtxosByPaymentCredentials: unsupported,
+          getTxHistoryByPaymentCredentials: unsupported,
+        }),
+      })
+      const res = await app.inject({ method: 'POST', url, payload: { addresses } })
+      expect(res.statusCode).toBe(501)
+      expect(res.json()).toMatchObject({ error: { code: 'NOT_IMPLEMENTED' } })
+    },
+  )
+
+  it('rejects a malformed credential before querying either provider method', async () => {
+    const malformed = bech32.encode('addr_vkh', bech32.toWords(new Uint8Array(27)), 1023)
+    app = await buildServer({ provider: fakeProvider({}) })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/utxos',
+      payload: { addresses: [malformed] },
+    })
+    expect(res.statusCode).toBe(400)
   })
 
   // A repeated address in a batch large enough for the Koios provider to split by body size lands
@@ -637,6 +806,52 @@ describe('POST /v1/addresses/txs', () => {
 
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual([tx('aa')])
+  })
+
+  it('reads mixed address and credential history through one provider call', async () => {
+    const history = [tx('ab')]
+    const addressCalls: string[][] = []
+    const credentialCalls: [string[], number | undefined, string[] | undefined][] = []
+    app = await buildServer({
+      provider: fakeProvider({
+        getTxHistoryByAddresses: async (addresses) => {
+          addressCalls.push(addresses)
+          return []
+        },
+        getTxHistoryByPaymentCredentials: async (credentials, afterBlock, addresses) => {
+          credentialCalls.push([credentials, afterBlock, addresses])
+          return history
+        },
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/txs',
+      payload: { addresses: [USED, USED_CREDENTIAL], after: 7 },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual(history)
+    expect(addressCalls).toEqual([])
+    expect(credentialCalls).toEqual([[['03'.repeat(28)], 7, [USED]]])
+  })
+
+  it('passes the after cursor to a credential-only history read', async () => {
+    const credentialCalls: [string[], number | undefined, string[] | undefined][] = []
+    app = await buildServer({
+      provider: fakeProvider({
+        getTxHistoryByPaymentCredentials: async (credentials, afterBlock, addresses) => {
+          credentialCalls.push([credentials, afterBlock, addresses])
+          return []
+        },
+      }),
+    })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/addresses/txs',
+      payload: { addresses: [USED_CREDENTIAL], after: 7 },
+    })
+    expect(res.statusCode).toBe(200)
+    expect(credentialCalls).toEqual([[['03'.repeat(28)], 7, []]])
   })
 
   it('passes the after cursor through as a block height', async () => {

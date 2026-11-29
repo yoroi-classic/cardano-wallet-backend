@@ -58,6 +58,69 @@ describe('koios getUtxosByAddresses', () => {
     reference_script: null,
   }
 
+  it('reads payment-credential UTxOs through the paged credential endpoint', async () => {
+    const { fetchImpl, calls } = fakeFetch(async () => [{ ...ROW, value: '9007199254740993' }])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+    const result = await provider.getUtxosByPaymentCredentials(['03'.repeat(28)])
+    expect(result[0]?.value).toBe('9007199254740993')
+    expect(calls[0]?.url).toBe(`${BASE}/credential_utxos?order=tx_hash.asc,tx_index.asc&limit=1000`)
+    expect(JSON.parse(String(calls[0]?.body))).toEqual({
+      _payment_credentials: ['03'.repeat(28)],
+      _extended: true,
+    })
+  })
+
+  it('returns two outputs of one transaction from the credential UTxO read', async () => {
+    const { fetchImpl } = fakeFetch(async () => [
+      { ...ROW, tx_index: 0, value: '1000000' },
+      { ...ROW, tx_index: 1, value: '2000000' },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+    const result = await provider.getUtxosByPaymentCredentials(['03'.repeat(28)])
+    expect(result.map((utxo) => [utxo.outputIndex, utxo.value])).toEqual([
+      [0, '1000000'],
+      [1, '2000000'],
+    ])
+  })
+
+  it('follows credential UTxO pages past the 1000-row response limit', async () => {
+    const rows = Array.from({ length: 1_001 }, (_, index) => ({
+      ...ROW,
+      tx_hash: index.toString(16).padStart(64, '0'),
+      tx_index: 0,
+      value: String(index + 1),
+      asset_list: null,
+      inline_datum: null,
+    }))
+    const calls: Call[] = []
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, method: init?.method, body: init?.body, headers: init?.headers })
+      const query = new URL(url).searchParams
+      if (query.get('or') === null) {
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (name) => (name === 'content-range' ? '0-999/1001' : null) },
+          json: async () => rows.slice(0, 1_000),
+          text: async () => '',
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name === 'content-range' ? '0-0/1' : null) },
+        json: async () => rows.slice(1_000),
+        text: async () => '',
+      }
+    }
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+    const result = await provider.getUtxosByPaymentCredentials(['03'.repeat(28)])
+    expect(result).toHaveLength(1_001)
+    expect(result[1_000]?.value).toBe('1001')
+    expect(calls).toHaveLength(2)
+    expect(new URL(calls[1]!.url).searchParams.get('or')).toContain('tx_hash.gt.')
+  })
+
   it('maps a utxo with assets and inline datum (regression) and posts _extended', async () => {
     const { fetchImpl, calls } = fakeFetch(async () => [ROW])
     const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
@@ -423,6 +486,24 @@ describe('koios getTxHistoryByAddresses', () => {
     { tx_hash: 'aa', block_height: 10, block_time: 100, epoch_no: 1 },
   ]
   const TX_INFO = [txInfoRowFor('bb', 9), txInfoRowFor('aa', 10)]
+
+  it('reads payment-credential history and hydrates transaction details', async () => {
+    const { fetchImpl, calls } = fakeFetchByPath({
+      '/credential_txs': ADDRESS_TXS,
+      '/tx_info': TX_INFO,
+    })
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], 8)
+    expect(history.map((transaction) => transaction.txHash)).toEqual(['bb', 'aa'])
+    expect(history[0]).toMatchObject({ blockHash: 'h9', fee: '150000' })
+    const listCall = calls.find((call) => call.url.includes('/credential_txs'))
+    expect(JSON.parse(String(listCall?.body))).toEqual({
+      _payment_credentials: ['03'.repeat(28)],
+      _after_block_height: 8,
+    })
+    const detailsCall = calls.find((call) => call.url.includes('/tx_info'))
+    expect(JSON.parse(String(detailsCall?.body))).toMatchObject({ _tx_hashes: ['bb', 'aa'] })
+  })
 
   it('lists then details transactions, mapped and oldest-first (regression)', async () => {
     const { fetchImpl, calls } = fakeFetchByPath({
@@ -891,6 +972,197 @@ describe('koios getTxHistoryByAddresses', () => {
       MalformedUpstreamError,
     )
     expect(offsets).toEqual(['0', '50', '0', '50'])
+  })
+
+  // Serves /address_txs and /credential_txs as Content-Range pages of the given rows, and /tx_info
+  // with the given in-block index per transaction.
+  function mixedHistoryFetch(
+    addressRows: { tx_hash: string; block_height: number }[],
+    credentialRows: { tx_hash: string; block_height: number }[],
+    blockIndex: Record<string, number> = {},
+  ): { fetchImpl: FetchLike; calls: Call[] } {
+    const calls: Call[] = []
+    const all = new Map([...addressRows, ...credentialRows].map((row) => [row.tx_hash, row]))
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, method: init?.method, body: init?.body })
+      if (url.includes('/tx_info')) {
+        const hashes = (JSON.parse(String(init?.body)) as { _tx_hashes: string[] })._tx_hashes
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            hashes.map((hash) => ({
+              ...txInfoRowFor(hash, all.get(hash)!.block_height),
+              tx_block_index: blockIndex[hash] ?? 0,
+            })),
+          text: async () => '',
+        }
+      }
+      const source = url.includes('/credential_txs') ? credentialRows : addressRows
+      const rows = source.map((row) => ({ ...row, block_time: row.block_height * 10, epoch_no: 1 }))
+      const query = new URL(url).searchParams
+      const offset = Number(query.get('offset'))
+      const page = rows.slice(offset, offset + Number(query.get('limit')))
+      if (page.length === 0) {
+        return { ok: true, status: 200, json: async () => [], text: async () => '' }
+      }
+      const end = offset + page.length - 1
+      return {
+        ok: true,
+        status: end + 1 === rows.length ? 200 : 206,
+        headers: {
+          get: (name) => (name === 'content-range' ? `${offset}-${end}/${rows.length}` : null),
+        },
+        json: async () => page,
+        text: async () => '',
+      }
+    }
+    return { fetchImpl, calls }
+  }
+
+  it('cuts a mixed address and credential page at 50 transactions, keeping the boundary block', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const addressRows = Array.from({ length: 50 }, (_, index) => ({
+      tx_hash: hash('a', index + 1),
+      block_height: index + 1,
+    }))
+    const credentialRows = [
+      { tx_hash: hash('c', 50), block_height: 50 },
+      ...Array.from({ length: 49 }, (_, index) => ({
+        tx_hash: hash('c', index + 100),
+        block_height: index + 100,
+      })),
+    ]
+    const { fetchImpl, calls } = mixedHistoryFetch(addressRows, credentialRows)
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], 0, [BYRON_A])
+
+    expect(history).toHaveLength(51)
+    expect(history.at(-1)?.block).toBe(50)
+    expect(history.filter((transaction) => transaction.block === 50)).toHaveLength(2)
+    expect(history.every((transaction) => transaction.block <= 50)).toBe(true)
+    const listBodies = calls
+      .filter((call) => !call.url.includes('/tx_info'))
+      .map((call) => JSON.parse(String(call.body)))
+    expect(listBodies).toContainEqual({ _addresses: [BYRON_A], _after_block_height: 0 })
+    expect(listBodies).toContainEqual({
+      _payment_credentials: ['03'.repeat(28)],
+      _after_block_height: 0,
+    })
+  })
+
+  it('cuts a mixed page at 50 transactions when the next union row is in a later block', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const addressRows = Array.from({ length: 51 }, (_, index) => ({
+      tx_hash: hash('a', index + 1),
+      block_height: index + 1,
+    }))
+    const { fetchImpl } = mixedHistoryFetch(addressRows, [
+      { tx_hash: hash('c', 60), block_height: 60 },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+  })
+
+  it('chooses the oldest page when credential history is older than address history', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const { fetchImpl, calls } = mixedHistoryFetch(
+      Array.from({ length: 50 }, (_, index) => ({
+        tx_hash: hash('a', index + 100),
+        block_height: index + 100,
+      })),
+      Array.from({ length: 50 }, (_, index) => ({
+        tx_hash: hash('c', index + 1),
+        block_height: index + 1,
+      })),
+    )
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+    const listUrls = calls.map((call) => call.url).filter((url) => !url.includes('/tx_info'))
+    expect(listUrls.filter((url) => url.includes('/address_txs')).length).toBeGreaterThan(0)
+    for (const url of listUrls) {
+      expect(url).toMatch(/\/(address|credential)_txs\?order=block_height\.asc,tx_hash\.asc&/)
+    }
+  })
+
+  it('pages a long credential history from /credential_txs', async () => {
+    const hash = (index: number) => 'c' + index.toString(16).padStart(63, '0')
+    const { fetchImpl, calls } = mixedHistoryFetch(
+      [],
+      Array.from({ length: 60 }, (_, index) => ({
+        tx_hash: hash(index),
+        block_height: index < 55 ? 1 : 2,
+      })),
+    )
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)])
+
+    expect(history).toHaveLength(55)
+    const listUrls = calls.map((call) => call.url).filter((url) => !url.includes('/tx_info'))
+    expect(listUrls.length).toBeGreaterThan(1)
+    for (const url of listUrls) {
+      expect(url).toContain('/credential_txs?order=block_height.asc,tx_hash.asc&')
+    }
+  })
+
+  it('counts a transaction found by both an address and a credential once', async () => {
+    const hash = (prefix: string, block: number) => prefix + block.toString(16).padStart(63, '0')
+    const addressRows = Array.from({ length: 50 }, (_, index) => ({
+      tx_hash: hash('a', index + 1),
+      block_height: index + 1,
+    }))
+    const { fetchImpl, calls } = mixedHistoryFetch(addressRows, [
+      addressRows[0]!,
+      { tx_hash: hash('c', 51), block_height: 51 },
+    ])
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.block)).toEqual(
+      Array.from({ length: 50 }, (_, index) => index + 1),
+    )
+    const hashes = calls
+      .filter((call) => call.url.includes('/tx_info'))
+      .flatMap((call) => (JSON.parse(String(call.body)) as { _tx_hashes: string[] })._tx_hashes)
+    expect(hashes).toHaveLength(50)
+    expect(new Set(hashes).size).toBe(50)
+  })
+
+  it('orders a block shared by address and credential history in chain order', async () => {
+    const addressTx = 'a'.repeat(64)
+    const credentialTx = 'c'.repeat(64)
+    const { fetchImpl, calls } = mixedHistoryFetch(
+      [{ tx_hash: addressTx, block_height: 10 }],
+      [{ tx_hash: credentialTx, block_height: 10 }],
+      { [addressTx]: 3, [credentialTx]: 1 },
+    )
+    const provider = createKoiosProvider({ baseUrl: BASE, fetchImpl })
+
+    const history = await provider.getTxHistoryByPaymentCredentials(['03'.repeat(28)], undefined, [
+      BYRON_A,
+    ])
+
+    expect(history.map((transaction) => transaction.txHash)).toEqual([credentialTx, addressTx])
+    expect(calls.filter((call) => call.url.includes('/tx_info'))).toHaveLength(1)
   })
 
   it('k-way merges sparse packed streams and counts shared transactions once', async () => {

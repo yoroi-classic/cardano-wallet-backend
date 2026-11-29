@@ -26,6 +26,9 @@ export interface AddressCapability {
    */
   getUtxosByAddresses(addresses: string[]): Promise<Utxo[]>
 
+  /** Every UTxO controlled by any of the given 28-byte payment-key credentials (lowercase hex). */
+  getUtxosByPaymentCredentials(paymentCredentials: string[]): Promise<Utxo[]>
+
   /**
    * Transaction history for a set of addresses, oldest first. `afterBlock` pages forward:
    * pass the block height of the last transaction already seen to get the next page.
@@ -34,4 +37,16 @@ export interface AddressCapability {
    * same wallet, most commonly) appears exactly once, not once per matching address.
    */
   getTxHistoryByAddresses(addresses: string[], afterBlock?: number): Promise<WalletTransaction[]>
+
+  /**
+   * Transaction history controlled by any of the given payment-key credentials, merged with the
+   * history of any given full addresses, oldest first and paged on `afterBlock` like
+   * `getTxHistoryByAddresses`. Both sides are combined before one page is chosen, so the page
+   * keeps chain order within a block and a block-height cursor cannot skip either side.
+   */
+  getTxHistoryByPaymentCredentials(
+    paymentCredentials: string[],
+    afterBlock?: number,
+    addresses?: string[],
+  ): Promise<WalletTransaction[]>
 }
